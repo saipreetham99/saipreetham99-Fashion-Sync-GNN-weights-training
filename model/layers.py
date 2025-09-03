@@ -1,234 +1,163 @@
-from .initializations import *
+from .initializations import weight_variable_random_uniform, weight_variable_he_init, bias_variable_zero
 import tensorflow as tf
 
-# global unique layer ID dictionary for layer name assignment
-_LAYER_UIDS = {}
 
-
-def dot(x, y, sparse=False):
-    """Wrapper for tf.matmul (sparse vs dense)."""
-    if sparse:
-        res = tf.sparse_tensor_dense_matmul(x, y)
-    else:
-        res = tf.matmul(x, y)
-    return res
-
-
-def get_layer_uid(layer_name=''):
-    """Helper function, assigns unique layer IDs
-    """
-    if layer_name not in _LAYER_UIDS:
-        _LAYER_UIDS[layer_name] = 1
-        return 1
-    else:
-        _LAYER_UIDS[layer_name] += 1
-        return _LAYER_UIDS[layer_name]
-
-
-class Layer(object):
-    """Base layer class. Defines basic API for all layer objects.
-    # Properties
-        name: String, defines the variable scope of the layer.
-            Layers with common name share variables. (TODO)
-        logging: Boolean, switches Tensorflow histogram logging on/off
-    # Methods
-        _call(inputs): Defines computation graph of layer
-            (i.e. takes input, returns output)
-        __call__(inputs): Wrapper for _call()
-        _log_vars(): Log all variables
-    """
-    def __init__(self, **kwargs):
-        allowed_kwargs = {'name', 'logging'}
-        for kwarg in kwargs.keys():
-            assert kwarg in allowed_kwargs, 'Invalid keyword argument: ' + kwarg
-        name = kwargs.get('name')
-        if not name:
-            layer = self.__class__.__name__.lower()
-            name = layer + '_' + str(get_layer_uid(layer))
-        self.name = name
-        self.vars = {}
-        logging = kwargs.get('logging', False)
-        self.logging = logging
-        self.sparse_inputs = False
-
-    def _call(self, inputs):
-        return inputs
-
-    def __call__(self, input):
-        with tf.name_scope(self.name):
-            if self.logging and not self.sparse_inputs:
-                tf.summary.histogram(self.name + '/input', input)
-            outputs = self._call(input)
-            if self.logging:
-                tf.summary.histogram(self.name + '/outputs', outputs)
-            return outputs
-
-    def _log_vars(self):
-        for var in self.vars:
-            tf.summary.histogram(self.name + '/vars/' + var, self.vars[var])
-
-
-class Dense(Layer):
+class Dense(tf.keras.layers.Layer):
     """Dense layer"""
-    def __init__(self, input_dim, output_dim, is_train, dropout=0., act=tf.nn.relu,
-                 bias=False, batch_norm=False, **kwargs):
+    def __init__(self, output_dim, dropout=0., act=tf.nn.relu,
+                 use_bias=False, use_batch_norm=False, **kwargs):
         super(Dense, self).__init__(**kwargs)
 
-        with tf.variable_scope(self.name + '_vars'):
-            self.vars['weights'] = weight_variable_random_uniform(input_dim, output_dim, name="weights")
-
-            if bias:
-                self.vars['node_bias'] = bias_variable_zero([output_dim], name="bias_n")
-
-
-        self.bias = bias
-        self.batch_norm = batch_norm
-        self.is_train = is_train
-
-        self.dropout = dropout
+        self.output_dim = output_dim
+        self.dropout_rate = dropout
         self.act = act
-        if self.logging:
-            self._log_vars()
+        self.use_bias = use_bias
+        self.use_batch_norm = use_batch_norm
 
-    def _call(self, input):
-        x_n = input
-        x_n = tf.nn.dropout(x_n, 1 - self.dropout)
-        x_n = tf.matmul(x_n, self.vars['weights'])
+        self.dropout = tf.keras.layers.Dropout(self.dropout_rate)
+        if self.use_batch_norm:
+            self.batch_norm = tf.keras.layers.BatchNormalization()
 
-        if self.bias and not self.batch_norm: # do not use bias if using bn
-            x_n += self.vars['node_bias']
+    def build(self, input_shape):
+        self.weights_var = self.add_weight(
+            name='weights',
+            shape=(input_shape[-1], self.output_dim),
+            initializer=weight_variable_random_uniform(),
+            trainable=True
+        )
+        if self.use_bias and not self.use_batch_norm:
+            self.bias_var = self.add_weight(
+                name='bias',
+                shape=(self.output_dim,),
+                initializer=bias_variable_zero(),
+                trainable=True
+            )
 
-        n_outputs = self.act(x_n)
+    def call(self, inputs, training=False):
+        x = self.dropout(inputs, training=training)
+        x = tf.matmul(x, self.weights_var)
 
-        if self.batch_norm:
-            n_outputs = tf.layers.batch_normalization(n_outputs, training=self.is_train)
+        if self.use_bias and not self.use_batch_norm:
+            x += self.bias_var
 
-        return n_outputs
+        x = self.act(x)
 
-    def __call__(self, input):
-        with tf.name_scope(self.name):
-            if self.logging:
-                tf.summary.histogram(self.name + '/input', input)
-            outputs_n = self._call(input)
-            if self.logging:
-                tf.summary.histogram(self.name + '/outputs_n', outputs_n)
-            return outputs_n
+        if self.use_batch_norm:
+            x = self.batch_norm(x, training=training)
+
+        return x
 
 
-class GCN(Layer):
+class GCN(tf.keras.layers.Layer):
     """Graph convolution layer for multiple degree adjacencies"""
-    def __init__(self, input_dim, output_dim, support, num_support, is_train, dropout=0.,
-                 act=tf.nn.relu, bias=False, batch_norm=False, init='def', **kwargs):
+    def __init__(self, output_dim, num_support, dropout=0.,
+                 act=tf.nn.relu, use_bias=False, use_batch_norm=False, init='def', **kwargs):
         super(GCN, self).__init__(**kwargs)
-        assert init in ['def', 'he']
-        with tf.variable_scope(self.name + '_vars'):
-            if init == 'def':
-                init_func = weight_variable_random_uniform
-            else:
-                init_func = weight_variable_he_init
 
-            
-            self.vars['weights'] = [init_func(input_dim, output_dim,
-                                            name='weights_n_%d' % i)
-                                            for i in range(num_support)]
+        if init == 'def':
+            self.initializer = weight_variable_random_uniform()
+        else:
+            self.initializer = weight_variable_he_init()
 
-            if bias:
-                self.vars['bias_n'] = bias_variable_zero([output_dim], name="bias_n")
-
-            self.weights = self.vars['weights']
-
-        self.dropout = dropout
-
-        self.batch_norm = batch_norm
-        self.is_train = is_train
-
-        self.bias = bias
-        # TODO, REMOVE
-        # support = tf.sparse_split(axis=1, num_split=num_support, sp_input=support)
-        self.support = support
-
+        self.output_dim = output_dim
+        self.num_support = num_support
+        self.dropout_rate = dropout
         self.act = act
+        self.use_bias = use_bias
+        self.use_batch_norm = use_batch_norm
 
-        if self.logging:
-            self._log_vars()
+        self.dropout = tf.keras.layers.Dropout(self.dropout_rate)
+        if self.use_batch_norm:
+            self.batch_norm = tf.keras.layers.BatchNormalization()
 
-    def _call(self, input):
-        x_n = tf.nn.dropout(input, 1 - self.dropout)
+    def build(self, input_shape):
+        features_shape = input_shape[0]
+        self.weights_vars = [self.add_weight(name=f'weights_{i}',
+                                            shape=(features_shape[-1], self.output_dim),
+                                            initializer=self.initializer,
+                                            trainable=True)
+                           for i in range(self.num_support)]
 
-        supports_n = []
+        if self.use_bias:
+            self.bias_var = self.add_weight(name='bias',
+                                           shape=(self.output_dim,),
+                                           initializer=bias_variable_zero(),
+                                           trainable=True)
 
-        for i in range(len(self.support)):
-            wn = self.weights[i]
+    def call(self, inputs, training=False):
+        features, supports = inputs
+
+        x = self.dropout(features, training=training)
+
+        supports_agg = []
+        for i in range(self.num_support):
+            w = self.weights_vars[i]
             # multiply feature matrices with weights
-            tmp_n = dot(x_n, wn, sparse=self.sparse_inputs)
-
-            support = self.support[i]
-
+            tmp = tf.matmul(x, w)
+            support = supports[i]
             # then multiply with rating matrices
-            supports_n.append(tf.sparse_tensor_dense_matmul(support, tmp_n))
+            supports_agg.append(tf.sparse.matmul(support, tmp))
 
-        z_n = tf.add_n(supports_n)
+        z = tf.add_n(supports_agg)
 
-        if self.bias:
-            z_n = tf.nn.bias_add(z_n, self.vars['bias_n'])
+        if self.use_bias:
+            z = tf.nn.bias_add(z, self.bias_var)
 
-        n_outputs = self.act(z_n)
+        outputs = self.act(z)
 
-        if self.batch_norm:
-            n_outputs = tf.layers.batch_normalization(n_outputs, training=self.is_train)
+        if self.use_batch_norm:
+            outputs = self.batch_norm(outputs, training=training)
 
-        return n_outputs
-
-    def __call__(self, input):
-        with tf.name_scope(self.name):
-            if self.logging and not self.sparse_inputs:
-                tf.summary.histogram(self.name + '/input', input)
-            outputs_n = self._call(input)
-            if self.logging:
-                tf.summary.histogram(self.name + '/outputs_n', outputs_n)
-            return outputs_n
+        return outputs
 
 
-class MLPDecoder(Layer):
+class MLPDecoder(tf.keras.layers.Layer):
     """
     MLP-based decoder model layer for edge-prediction.
     """
-    def __init__(self, num_classes, r_indices, c_indices, input_dim,
-                 dropout=0., act=lambda x: x, n_out=1, use_bias=False, **kwargs):
+    def __init__(self, dropout=0., act=lambda x: x, n_out=1, use_bias=False, **kwargs):
         super(MLPDecoder, self).__init__(**kwargs)
 
-        with tf.variable_scope(self.name + '_vars'):
-            self.vars['weights'] = weight_variable_random_uniform(input_dim, n_out, name='weights')
-            if use_bias:
-                self.vars['bias'] = bias_variable_zero([n_out], name="bias")
-
-        self.r_indices = r_indices
-        self.c_indices = c_indices
-
-        self.dropout = dropout
+        self.dropout_rate = dropout
         self.act = act
         self.n_out = n_out
         self.use_bias = use_bias
-        if self.logging:
-            self._log_vars()
 
-    def _call(self, inputs):
-        node_inputs = tf.nn.dropout(inputs, 1 - self.dropout)
+        self.dropout = tf.keras.layers.Dropout(self.dropout_rate)
 
-        # r corresponds to the selected rows, and c to the selected columns
-        row_inputs = tf.gather(node_inputs, self.r_indices)
-        col_inputs = tf.gather(node_inputs, self.c_indices)
+    def build(self, input_shape):
+        node_embeddings_shape = input_shape[0]
+        self.weights_var = self.add_weight(
+            name='weights',
+            shape=(node_embeddings_shape[-1], self.n_out),
+            initializer=weight_variable_random_uniform(),
+            trainable=True
+        )
+        if self.use_bias:
+            self.bias_var = self.add_weight(
+                name='bias',
+                shape=(self.n_out,),
+                initializer=bias_variable_zero(),
+                trainable=True
+            )
+
+    def call(self, inputs, training=False):
+        node_embeddings, r_indices, c_indices = inputs
+
+        node_embeddings = self.dropout(node_embeddings, training=training)
+
+        row_inputs = tf.gather(node_embeddings, r_indices)
+        col_inputs = tf.gather(node_embeddings, c_indices)
 
         diff = tf.abs(row_inputs - col_inputs)
 
-        outputs = tf.matmul(diff, self.vars['weights'])
+        outputs = tf.matmul(diff, self.weights_var)
 
         if self.use_bias:
-            outputs += self.vars['bias']
+            outputs += self.bias_var
 
         if self.n_out == 1:
-            outputs = tf.squeeze(outputs) # remove single dimension
+            outputs = tf.squeeze(outputs, axis=-1)
 
         outputs = self.act(outputs)
-
         return outputs

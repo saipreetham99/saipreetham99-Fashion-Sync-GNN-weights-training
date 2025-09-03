@@ -1,4 +1,3 @@
-
 import argparse
 import time
 
@@ -11,13 +10,14 @@ import shutil
 
 from utils import sparse_to_tuple, get_degree_supports, normalize_nonsym_adj
 from model.CompatibilityGAE import CompatibilityGAE
-from utils import construct_feed_dict, write_log, support_dropout
+from model.metrics import sigmoid_cross_entropy, sigmoid_accuracy, softmax_confusion_matrix
+from utils import write_log, support_dropout
 from dataloaders import DataLoaderPolyvore, DataLoaderFashionGen, DataLoaderAmazon
 
 # Set random seed
 seed = int(time.time()) # 12342
 np.random.seed(seed)
-tf.set_random_seed(seed)
+tf.random.set_seed(seed)
 
 # Settings
 ap = argparse.ArgumentParser()
@@ -76,11 +76,8 @@ HIDDEN = args['hidden']
 LR = args['learning_rate']
 WRITESUMMARY = args['write_summary']
 SUMMARIESDIR = args['summaries_dir']
-FEATURES = "img"
-NUMCLASSES = 2
 DEGREE = args['degree']
 BATCH_NORM = args['batch_norm']
-BN_AS_TRAIN = False
 SUP_DO = args['support_dropout']
 ADJ_SELF_CONNECTIONS = True
 VERBOSE = True
@@ -107,6 +104,8 @@ elif DATASET == 'amazon':
     _, adj_val, val_labels, val_r_indices, val_c_indices = dl.get_phase('valid')
     _, adj_test, test_labels, test_r_indices, test_c_indices = dl.get_phase('test')
     train_features, mean, std = dl.normalize_features(train_features, get_moments=True)
+    val_features = train_features
+    test_features = train_features
 else:
     raise NotImplementedError('A data loader for dataset {} does not exist'.format(DATASET))
 
@@ -144,88 +143,114 @@ for i in range(1, len(train_support)):
     if DATASET != 'amazon':
         q_support[i] = normalize_nonsym_adj(q_support[i])
     if DATASET == 'polyvore':
-        res_q_support[i] = normalize_nonsym_adj(res_q_support[i])    
+        res_q_support[i] = normalize_nonsym_adj(res_q_support[i])
 
-num_support = len(train_support)
-placeholders = {
-    'row_indices': tf.placeholder(tf.int32, shape=(None,)),
-    'col_indices': tf.placeholder(tf.int32, shape=(None,)),
-    'dropout': tf.placeholder_with_default(0., shape=()),
-    'weight_decay': tf.placeholder_with_default(0., shape=()),
-    'is_train': tf.placeholder_with_default(True, shape=()),
-    'support': [tf.sparse_placeholder(tf.float32, shape=(None, None)) for sup in range(num_support)],
-    'node_features': tf.placeholder(tf.float32, shape=(None, None)),
-    'labels': tf.placeholder(tf.float32, shape=(None,))   
-}
+def to_sparse_tensor(sparse_matrix):
+    if not isinstance(sparse_matrix, sp.coo_matrix):
+        sparse_matrix = sp.coo_matrix(sparse_matrix)
+    sparse_tuple = sparse_to_tuple(sparse_matrix)
+    return tf.SparseTensor(indices=sparse_tuple[0], values=sparse_tuple[1], dense_shape=sparse_tuple[2])
 
-model = CompatibilityGAE(placeholders,
-                    input_dim=train_features.shape[1],
-                    num_classes=NUMCLASSES,
-                    num_support=num_support,
-                    hidden=HIDDEN,
-                    learning_rate=LR,
-                    logging=True,
-                    batch_norm=BATCH_NORM,
-                    wd=args['weight_decay'])
-
-# Feed_dicts for validation and test set stay constant over different update steps
-train_feed_dict = construct_feed_dict(placeholders, train_features, train_support,
-                    train_labels, train_r_indices, train_c_indices, DO)
+train_support_sp = [to_sparse_tensor(m) for m in train_support]
+val_support_sp = [to_sparse_tensor(m) for m in val_support]
+test_support_sp = [to_sparse_tensor(m) for m in test_support]
 if DATASET != 'amazon':
-    val_feed_dict = construct_feed_dict(placeholders, val_features, val_support,
-                        val_labels, val_r_indices, val_c_indices, 0., is_train=BN_AS_TRAIN)
-    test_feed_dict = construct_feed_dict(placeholders, test_features, test_support,
-                        test_labels, test_r_indices, test_c_indices, 0., is_train=BN_AS_TRAIN)
-    q_feed_dict = construct_feed_dict(placeholders, test_features, q_support,
-                        q_labels, q_r_indices, q_c_indices, 0., is_train=BN_AS_TRAIN)
-else:
-    val_feed_dict = construct_feed_dict(placeholders, train_features, val_support,
-                        val_labels, val_r_indices, val_c_indices, 0., is_train=BN_AS_TRAIN)
-    test_feed_dict = construct_feed_dict(placeholders, train_features, test_support,
-                        test_labels, test_r_indices, test_c_indices, 0., is_train=BN_AS_TRAIN)
+    q_support_sp = [to_sparse_tensor(m) for m in q_support]
+if DATASET == 'polyvore':
+    res_q_support_sp = [to_sparse_tensor(m) for m in res_q_support]
 
-# Collect all variables to be logged into summary
-merged_summary = tf.summary.merge_all()
+train_features = tf.convert_to_tensor(train_features, dtype=tf.float32)
+train_labels = tf.convert_to_tensor(train_labels, dtype=tf.float32)
+train_r_indices = tf.convert_to_tensor(train_r_indices, dtype=tf.int32)
+train_c_indices = tf.convert_to_tensor(train_c_indices, dtype=tf.int32)
 
-sess = tf.Session()
-sess.run(tf.global_variables_initializer())
+val_features = tf.convert_to_tensor(val_features, dtype=tf.float32)
+val_labels = tf.convert_to_tensor(val_labels, dtype=tf.float32)
+val_r_indices = tf.convert_to_tensor(val_r_indices, dtype=tf.int32)
+val_c_indices = tf.convert_to_tensor(val_c_indices, dtype=tf.int32)
+
+test_features = tf.convert_to_tensor(test_features, dtype=tf.float32)
+test_labels = tf.convert_to_tensor(test_labels, dtype=tf.float32)
+test_r_indices = tf.convert_to_tensor(test_r_indices, dtype=tf.int32)
+test_c_indices = tf.convert_to_tensor(test_c_indices, dtype=tf.int32)
+
+if DATASET != 'amazon':
+    q_labels = tf.convert_to_tensor(q_labels, dtype=tf.float32)
+    q_r_indices = tf.convert_to_tensor(q_r_indices, dtype=tf.int32)
+    q_c_indices = tf.convert_to_tensor(q_c_indices, dtype=tf.int32)
+
+if DATASET == 'polyvore':
+    res_q_labels = tf.convert_to_tensor(res_q_labels, dtype=tf.float32)
+    res_q_r_indices = tf.convert_to_tensor(res_q_r_indices, dtype=tf.int32)
+    res_q_c_indices = tf.convert_to_tensor(res_q_c_indices, dtype=tf.int32)
+
+
+model = CompatibilityGAE(
+    hidden=HIDDEN,
+    num_support=len(train_support),
+    dropout=DO,
+    batch_norm=BATCH_NORM
+)
+
+optimizer = tf.keras.optimizers.Adam(learning_rate=LR)
 
 if WRITESUMMARY:
-    train_summary_writer = tf.summary.FileWriter(SUMMARIESDIR + '/train', sess.graph)
-    val_summary_writer = tf.summary.FileWriter(SUMMARIESDIR + '/val')
+    train_summary_writer = tf.summary.create_file_writer(SUMMARIESDIR + '/train')
+    val_summary_writer = tf.summary.create_file_writer(SUMMARIESDIR + '/val')
 else:
     train_summary_writer = None
     val_summary_writer = None
+
+checkpoint = tf.train.Checkpoint(optimizer=optimizer, model=model)
+ckpt_manager = tf.train.CheckpointManager(checkpoint, SUMMARIESDIR, max_to_keep=1)
+
+@tf.function
+def train_step(inputs, labels):
+    features, supports, r_indices, c_indices = inputs
+    with tf.GradientTape() as tape:
+        predictions = model((features, supports, r_indices, c_indices), training=True)
+        loss = sigmoid_cross_entropy(predictions, labels)
+
+    gradients = tape.gradient(loss, model.trainable_variables)
+    optimizer.apply_gradients(zip(gradients, model.trainable_variables))
+
+    accuracy = sigmoid_accuracy(predictions, labels)
+    return loss, accuracy
+
+@tf.function
+def eval_step(inputs, labels):
+    features, supports, r_indices, c_indices = inputs
+    predictions = model((features, supports, r_indices, c_indices), training=False)
+    loss = sigmoid_cross_entropy(predictions, labels)
+    accuracy = sigmoid_accuracy(predictions, labels)
+    conf_matrix = softmax_confusion_matrix(predictions, labels)
+    return loss, accuracy, conf_matrix
 
 best_val_score = 0
 best_train_score = 0
 best_epoch_train_score = 0
 best_val_loss = np.inf
 best_epoch = 0
-wait = 0
 
 print('Training...')
 
 for epoch in range(NB_EPOCH):
     t = time.time()
 
-    # modify train_feed_dict with support dropout if needed
+    current_train_support = list(train_support_sp)
     if SUP_DO:
         # do not modify the first support, the self-connections one
         for i in range(1, len(train_support)):
             modified = support_dropout(train_support[i].copy(), SUP_DO, edge_drop=True)
             modified.data[...] = 1 # make it binary to normalize
             modified = normalize_nonsym_adj(modified)
-            modified = sparse_to_tuple(modified)
-            train_feed_dict.update({placeholders['support'][i]: modified})
+            current_train_support[i] = to_sparse_tensor(modified)
 
-    # run one iteration
-    outs = sess.run([model.opt_op, model.loss, model.accuracy, model.confmat], feed_dict=train_feed_dict)
-    
-    train_avg_loss = outs[1]
-    train_acc = outs[2]
+    train_inputs = (train_features, current_train_support, train_r_indices, train_c_indices)
+    train_avg_loss, train_acc = train_step(train_inputs, train_labels)
 
-    val_avg_loss, val_acc, conf = sess.run([model.loss, model.accuracy, model.confmat], feed_dict=val_feed_dict)
+    val_inputs = (val_features, val_support_sp, val_r_indices, val_c_indices)
+    val_avg_loss, val_acc, conf = eval_step(val_inputs, val_labels)
 
     if VERBOSE:
         print("[*] Epoch:", '%04d' % (epoch + 1), "train_loss=", "{:.5f}".format(train_avg_loss),
@@ -245,26 +270,19 @@ for epoch in range(NB_EPOCH):
         best_val_score = val_acc
         best_epoch = epoch
         best_epoch_train_score = train_acc
-        saver = tf.train.Saver()
-        save_path = saver.save(sess, "%s/best_epoch.ckpt" % (SUMMARIESDIR))
+        ckpt_manager.save()
 
     if train_acc > best_train_score:
         best_train_score = train_acc
 
     if epoch % 50 == 0 and WRITESUMMARY:
-        # Train set summary
-        summary = sess.run(merged_summary, feed_dict=train_feed_dict)
-        train_summary_writer.add_summary(summary, epoch)
-        train_summary_writer.flush()
+        with train_summary_writer.as_default():
+            tf.summary.scalar('loss', train_avg_loss, step=epoch)
+            tf.summary.scalar('accuracy', train_acc, step=epoch)
 
-        # Validation set summary
-        summary = sess.run(merged_summary, feed_dict=val_feed_dict)
-        val_summary_writer.add_summary(summary, epoch)
-        val_summary_writer.flush()
-
-# store model
-saver = tf.train.Saver()
-save_path = saver.save(sess, "%s/%s.ckpt" % (SUMMARIESDIR, model.name), global_step=model.global_step)
+        with val_summary_writer.as_default():
+            tf.summary.scalar('loss', val_avg_loss, step=epoch)
+            tf.summary.scalar('accuracy', val_acc, step=epoch)
 
 if VERBOSE:
     print("\nOptimization Finished!")
@@ -289,5 +307,3 @@ print(json.dumps(results))
 json_outfile = SUMMARIESDIR + '/' + 'results.json'
 with open(json_outfile, 'w') as outfile:
     json.dump(results, outfile)
-
-sess.close()
